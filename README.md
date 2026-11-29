@@ -67,6 +67,23 @@ avec le moteur Tesseract intégré à l'application.
   mise dans le PDF en JPEG, ou en PNG si elle a des transparences. Le format AVIF n'est pas pris en charge (la
   version web le lit).
 
+### Modèles 3D
+
+Les PDF 3D (pièces mécaniques, maquettes, documents scientifiques produits par Acrobat ou par le paquet LaTeX media9)
+contiennent des modèles en relief, que la plupart des lecteurs ne montrent que sous forme d'image.
+
+- **Voir en relief** : double-cliquez sur le modèle dans la page (ou clic droit → « Voir le modèle 3D »), ou
+  Affichage → **Modèles 3D du document** (Ctrl+Maj+D, bouton « Modèles 3D » de la barre d'outils, visible quand le
+  document en contient). Le modèle s'ouvre sur la vue choisie par l'auteur du PDF, avec ses couleurs, et **tourne** à
+  la souris (Maj + glisser pour le déplacer, molette pour zoomer, double-clic pour revenir à la vue d'origine).
+- **Exporter** le modèle tel qu'il est dans le PDF (fichier `.u3d` ou `.prc`), ou **en OBJ** avec ses couleurs (un
+  fichier `.obj` et un fichier `.mtl`), lisible par Blender, les logiciels de CAO et d'impression 3D.
+- **Insérer un modèle 3D** (Édition → Insérer un modèle 3D) : U3D ou PRC, insérés tels quels, ou OBJ (avec les
+  couleurs de son fichier `.mtl`, s'il est à côté) et STL, convertis en U3D. Placez-le et redimensionnez-le comme une
+  image, puis Entrée ou « Valider ». Le modèle tourne dans Adobe Acrobat Reader ; une image du modèle, vue de trois
+  quarts, le remplace dans les autres lecteurs et à l'impression.
+- **Retirer** un modèle du document, depuis la même fenêtre (Ctrl+Z pour revenir).
+
 ### Organiser et assembler
 
 - **Organiser les pages** (Ctrl+R) : sélectionnez des pages au clic gauche, déplacez-les en les faisant glisser avec
@@ -145,6 +162,7 @@ réglages sont joints au PDF, sauf si vous décochez cette option avant de trans
 | Comparer deux PDF | Ctrl+Maj+C |
 | Reconnaissance de texte (OCR) | Ctrl+Maj+O |
 | Photos d'identité, modifier une planche | Ctrl+Maj+P, Ctrl+Maj+M |
+| Modèles 3D du document | Ctrl+Maj+D |
 
 ### Limites connues
 
@@ -168,6 +186,13 @@ réglages sont joints au PDF, sauf si vous décochez cette option avant de trans
   - le texte vertical (sur une page tournée qu'on choisit de ne pas redresser) n'est pas reconnu ;
   - le calque d'OCR posé par un autre logiciel est gardé : relire une telle page, case « Ignorer… » décochée, ajoute
     le texte de PDF Toolkit 2 à côté du sien.
+- **Modèles 3D** :
+  - le format PRC n'est pas affiché : la fenêtre montre l'image que le PDF met à sa place, et le fichier s'exporte ;
+  - d'un modèle U3D enregistré en plusieurs niveaux de détail, seule la version de base, plus simple, est affichée ;
+    les textures et les lignes ne le sont pas ;
+  - l'affichage se fait sans carte graphique : un très gros modèle (plus de 100 000 triangles) tourne par à-coups ;
+  - un modèle inséré n'a pas été essayé dans Adobe Acrobat Reader sur ce PC (absent) : il suit la norme et la façon
+    de faire du paquet LaTeX media9.
 
 ## Utiliser l'application
 
@@ -255,6 +280,7 @@ specifically requested by the user or the person installing or operating it.)*
 | Fichier | Rôle |
 |---|---|
 | `main.py` | l'application |
+| `pdf3d.py` | modèles 3D, sans Qt : format U3D (lecture et écriture), OBJ, STL, annotations 3D du PDF ; même code que `src/moteur/u3d.ts` et `modeles3d.ts` de la version web |
 | `make_icon.py` | génère l'icône de l'exécutable |
 | `PDF Toolkit 2.spec` | recette de construction de l'exécutable (PyInstaller) |
 | `installer/PDF Toolkit 2.iss` | script de l'installateur (Inno Setup) |

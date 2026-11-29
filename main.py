@@ -12,12 +12,13 @@ import threading
 import time
 
 import pymupdf
+import pdf3d
 from PySide6.QtCore import (
     QByteArray, QEvent, QMimeData, QPoint, QPointF, QRectF, QSize, QSizeF, Qt, QTimer, QUrl, QUrlQuery, Signal,
 )
 from PySide6.QtGui import (
     QAction, QColor, QDesktopServices, QDrag, QFont, QFontDatabase, QIcon, QImage, QKeySequence, QLinearGradient,
-    QPageLayout, QPageSize, QPainter, QPainterPath, QPen, QPixmap, QTextCharFormat, QTextCursor, QTransform,
+    QPageLayout, QPageSize, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QTextCharFormat, QTextCursor, QTransform,
 )
 from PySide6.QtPrintSupport import QPrintDialog, QPrinter
 from PySide6.QtWidgets import (
@@ -276,6 +277,8 @@ def make_icon(name):
         return compare_icon()
     if name == "ocr":
         return ocr_icon()
+    if name == "cube":
+        return cube_icon()
     glyph, color = ICONS[name]
     pixmap = QPixmap(64, 64)  # grande taille : reste net sur les écrans haute résolution
     pixmap.fill(Qt.GlobalColor.transparent)
@@ -946,6 +949,7 @@ class PageWidget(QWidget):
     rotate_requested = Signal(int, int)
     delete_requested = Signal(int)
     ocr_text_clicked = Signal(int)  # page : clic, en mode édition, sur un texte invisible (calque OCR)
+    model3d_requested = Signal(int, int)  # page, xref de l'annotation 3D à afficher en relief
 
     HANDLE = 10  # côté des poignées de redimensionnement, en pixels
     MIN_IMAGE_SIZE = 12  # en points
@@ -956,6 +960,7 @@ class PageWidget(QWidget):
         self.pixmap = QPixmap()
         self.spans = []
         self.fields = []
+        self.models3d = []  # modèles 3D de la page : (rectangle affiché en points, xref de l'annotation)
         self.zoom = 1.0
         self.edit_mode = False
         self.hovered = None
@@ -1124,8 +1129,19 @@ class PageWidget(QWidget):
             self.drag = None
 
     def mouseDoubleClickEvent(self, event):
-        if self.placement is not None and self._placement_hit(event.position()) == "move":
-            self.end_placement(True)
+        if self.placement is not None:
+            if self._placement_hit(event.position()) == "move":
+                self.end_placement(True)
+            return
+        annot = self._model3d_at(event.position())
+        if annot is not None and not self.edit_mode:
+            self.model3d_requested.emit(self.index, annot)
+
+    def _model3d_at(self, pos):
+        for rect, annot in self.models3d:
+            if self.to_widget(rect).contains(pos):
+                return annot
+        return None
 
     def set_highlights(self, rects, current):
         self.highlights = rects
@@ -1193,6 +1209,8 @@ class PageWidget(QWidget):
             self._update_cursor()
             self.update()
         if not self.edit_mode:
+            on_model = bool(self.models3d) and self._model3d_at(event.position()) is not None
+            self.setToolTip("Modèle 3D : double-clic pour le voir en relief" if on_model else "")
             return
         span = None if field is not None else self._span_at(event.position())
         if span is not self.hovered:
@@ -1265,6 +1283,11 @@ class PageWidget(QWidget):
             menu.addAction("✕ Annuler l'insertion", lambda: self.end_placement(False))
             menu.exec(event.globalPos())
             return
+        annot = self._model3d_at(QPointF(event.pos()))
+        if annot is not None:
+            menu.addAction(make_icon("cube"), "Voir le modèle 3D",
+                           lambda: self.model3d_requested.emit(self.index, annot))
+            menu.addSeparator()
         menu.addAction(make_icon("rotate_cw"), "Rotation horaire",
                        lambda: self.rotate_requested.emit(self.index, 90))
         menu.addAction(make_icon("rotate_ccw"), "Rotation anti-horaire",
@@ -6324,6 +6347,645 @@ def make_icon_label(glyph):
     return f'<span style="font-family: \'Segoe UI Symbol\'; font-size: 13pt; color: {SLATE};">{glyph}</span>'
 
 
+# --- Modèles 3D ------------------------------------------------------------
+
+MODEL_3D_FILTER = ("Modèles 3D (*.u3d *.prc *.obj *.stl);;U3D (*.u3d);;PRC (*.prc);;OBJ (*.obj);;STL (*.stl)")
+# Au-delà, un modèle est dessiné simplifié pendant qu'il tourne (dessin logiciel : environ 15 000 triangles par
+# seconde et demie), puis en entier dès que la souris s'arrête.
+MODEL_3D_INTERACTIVE_FACES = 12000
+# Au-delà, même immobile, un modèle est affiché simplifié (un dessin complet prendrait plusieurs secondes) ; les
+# exports gardent tous ses triangles.
+MODEL_3D_MAX_FACES = 60000
+MODEL_3D_HINT = "Glisser : tourner · Maj + glisser : déplacer · Molette : zoomer · Double-clic : vue d'origine"
+
+
+def cube_icon():
+    """Cube en perspective, trois faces de bleus différents : les modèles 3D."""
+    icon = QIcon()
+    for size in (18, 22, 32, 44, 64):
+        pixmap = QPixmap(size, size)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.scale(size / 64, size / 64)
+        top, left, right = QColor("#93c5fd"), QColor("#2563eb"), QColor("#1d4ed8")
+        painter.setPen(QPen(QColor("#1e3a8a"), 2.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
+                            Qt.PenJoinStyle.RoundJoin))
+        for color, points in ((top, [(32, 6), (58, 19), (32, 32), (6, 19)]),
+                              (left, [(6, 19), (32, 32), (32, 60), (6, 46)]),
+                              (right, [(32, 32), (58, 19), (58, 46), (32, 60)])):
+            painter.setBrush(color)
+            painter.drawPolygon(QPolygonF([QPointF(x, y) for x, y in points]))
+        painter.end()
+        icon.addPixmap(pixmap)
+    return icon
+
+
+def cluster_mesh(vertices, faces, target):
+    """Maillage allégé à target triangles au plus : les sommets proches sont fusionnés sur une grille de plus en plus
+    grossière (regroupement de sommets). La forme reste pleine, sans trous. faces : (i, j, k, r, g, b, a)."""
+    if len(faces) <= target:
+        return vertices, faces
+    lows = [min(v[k] for v in vertices) for k in range(3)]
+    extent = max(max(v[k] for v in vertices) - lows[k] for k in range(3)) or 1.0
+    lx, ly, lz = lows
+    for cells in (160, 112, 80, 56, 40, 28, 20, 14, 10):
+        size = extent / cells
+        index, sums, remap = {}, [], []
+        for x, y, z in vertices:
+            key = (int((x - lx) / size), int((y - ly) / size), int((z - lz) / size))
+            n = index.get(key)
+            if n is None:
+                n = index[key] = len(sums)
+                sums.append([0.0, 0.0, 0.0, 0])
+            total = sums[n]
+            total[0] += x
+            total[1] += y
+            total[2] += z
+            total[3] += 1
+            remap.append(n)
+        kept = {}
+        for face in faces:
+            a, b, c = remap[face[0]], remap[face[1]], remap[face[2]]
+            if a != b and b != c and a != c:
+                kept.setdefault(tuple(sorted((a, b, c))), (a, b, c) + tuple(face[3:]))
+        if len(kept) <= target:
+            break
+    return [(t[0] / t[3], t[1] / t[3], t[2] / t[3]) for t in sums], list(kept.values())
+
+
+def _normalized(v):
+    length = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) or 1.0
+    return (v[0] / length, v[1] / length, v[2] / length)
+
+
+def _cross(a, b):
+    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+
+def _rotated(v, axis, angle):
+    """Rotation du vecteur v autour de l'axe unitaire axis (formule de Rodrigues)."""
+    c, s = math.cos(angle), math.sin(angle)
+    d = (v[0] * axis[0] + v[1] * axis[1] + v[2] * axis[2]) * (1 - c)
+    cx = _cross(axis, v)
+    return tuple(v[k] * c + cx[k] * s + axis[k] * d for k in range(3))
+
+
+def qimage_rgb(image):
+    """(largeur, hauteur, octets RVB sans remplissage de fin de ligne) d'une QImage."""
+    image = image.convertToFormat(QImage.Format.Format_RGB888)
+    width, height, stride = image.width(), image.height(), image.bytesPerLine()
+    data = bytes(image.constBits())[:stride * height]
+    if stride != 3 * width:
+        data = b"".join(data[y * stride:y * stride + 3 * width] for y in range(height))
+    return width, height, data
+
+
+class Model3DView(QWidget):
+    """Modèle 3D dessiné sans carte graphique (QPainter, du plus loin au plus proche), vu depuis la caméra choisie
+    par l'auteur du PDF quand elle est connue. Glisser pour tourner autour du centre, Maj + glisser pour déplacer,
+    molette pour zoomer, double-clic pour revenir à la vue d'origine."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMinimumSize(380, 320)
+        self.model = None
+        self.vertices = []
+        self.faces = []  # (i, j, k, r, g, b, a) en indices de self.vertices
+        self.message = ""
+        self.poster = None  # image affichée quand le modèle n'est pas affichable (PRC)
+        self.home = None
+        self.camera = None
+        self.drag = None
+        self.simplified = None  # (sommets, triangles) dessinés pendant la rotation d'un gros modèle
+        self.interacting = False
+        self.settle_timer = QTimer(self)  # fin d'un zoom à la molette : retour au dessin complet
+        self.settle_timer.setSingleShot(True)
+        self.settle_timer.setInterval(250)
+        self.settle_timer.timeout.connect(self._settle)
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+
+    def set_model(self, model, view=None, message="", poster=None):
+        self.model = model if model is not None and model.parts else None
+        self.message = message
+        self.poster = poster
+        self.simplified = None
+        self.capped = False  # modèle trop gros, affiché simplifié même immobile
+        self.vertices, self.faces = [], []
+        if self.model is not None:
+            for part in self.model.parts:
+                offset = len(self.vertices)
+                self.vertices.extend(part.vertices)
+                for (i, j, k), color in zip(part.triangles, part.colors):
+                    r, g, b, a = (tuple(color) + (1.0,))[:4]
+                    self.faces.append((i + offset, j + offset, k + offset, r, g, b, a))
+            self._subdivide()
+            if len(self.faces) > MODEL_3D_MAX_FACES:
+                self.vertices, self.faces = cluster_mesh(self.vertices, self.faces, MODEL_3D_MAX_FACES)
+                self.capped = True
+            self.home = self._home_camera(view)
+        self.reset_view()
+
+    def _subdivide(self, budget=40000):
+        """Découpe les grands triangles en quatre, jusqu'à 1/16 de la taille du modèle : le dessin du plus loin au
+        plus proche se trompe beaucoup moins quand un petit objet traverse une grande face (pastilles d'un dé)."""
+        low, high = self.model.bounds()
+        limit = (math.dist(low, high) / 16) ** 2
+        vertices = self.vertices
+        pending, result = list(self.faces), []
+        while pending:
+            face = pending.pop()
+            i, j, k = face[:3]
+            a, b, c = vertices[i], vertices[j], vertices[k]
+            longest = max(sum((p - q) ** 2 for p, q in zip(a, b)), sum((p - q) ** 2 for p, q in zip(b, c)),
+                          sum((p - q) ** 2 for p, q in zip(c, a)))
+            if longest <= limit or len(result) + len(pending) + 3 > budget:
+                result.append(face)
+                continue
+            ab, bc, ca = len(vertices), len(vertices) + 1, len(vertices) + 2
+            vertices.extend((tuple((p + q) / 2 for p, q in zip(a, b)), tuple((p + q) / 2 for p, q in zip(b, c)),
+                             tuple((p + q) / 2 for p, q in zip(c, a))))
+            color = face[3:]
+            pending.extend(((i, ab, ca) + color, (ab, j, bc) + color, (ca, bc, k) + color, (ab, bc, ca) + color))
+        self.faces = result
+
+    def _simplified(self):
+        """Version allégée d'un gros modèle, dessinée pendant qu'il tourne (calculée au premier glissement)."""
+        if self.simplified is None:
+            self.simplified = cluster_mesh(self.vertices, self.faces, MODEL_3D_INTERACTIVE_FACES)
+        return self.simplified
+
+    def _settle(self):
+        if self.drag is None:
+            self.interacting = False
+            self.update()
+
+    def _home_camera(self, view):
+        low, high = self.model.bounds()
+        center = tuple((a + b) / 2 for a, b in zip(low, high))
+        radius = max(1e-9, math.dist(low, high) / 2)
+        c2w, distance, fov = None, None, 30.0
+        if view is not None:
+            c2w, distance, fov = view["c2w"], view.get("distance"), view.get("fov")
+        if c2w is None:
+            c2w, distance = pdf3d.camera_for(self.model)
+        forward = _normalized(c2w[6:9])
+        up = _normalized(c2w[3:6])
+        up = _normalized(tuple(u - forward[k] * sum(a * b for a, b in zip(up, forward)) for k, u in enumerate(up)))
+        left = _cross(up, forward)
+        position = tuple(c2w[9:12])
+        if not distance or distance <= 0:  # centre de rotation : le point du modèle le plus proche de l'axe de visée
+            distance = max(radius * 0.1, sum((c - p) * f for c, p, f in zip(center, position, forward)))
+        target = tuple(p + distance * f for p, f in zip(position, forward))
+        return {"left": left, "up": up, "forward": forward, "target": target, "distance": distance,
+                "fov": fov, "radius": radius}
+
+    def reset_view(self):
+        self.camera = dict(self.home) if self.home else None
+        self.update()
+
+    def render_image(self, width, height):
+        """Image du modèle sur fond blanc (aperçu affiché dans la page du PDF), toujours en entier."""
+        image = QImage(width, height, QImage.Format.Format_RGB32)
+        image.fill(Qt.GlobalColor.white)
+        painter = QPainter(image)
+        self._paint(painter, QRectF(0, 0, width, height), background=False, simplified=False)
+        painter.end()
+        return image
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        self._paint(painter, QRectF(self.rect()), simplified=self.interacting)
+
+    def _paint(self, painter, rect, background=True, simplified=False):
+        if background:
+            gradient = QLinearGradient(0, rect.top(), 0, rect.bottom())
+            gradient.setColorAt(0, QColor("#ffffff"))
+            gradient.setColorAt(1, QColor("#e2e8f0"))
+            painter.fillRect(rect, gradient)
+        if self.model is None or self.camera is None:
+            if self.poster is not None and not self.poster.isNull():
+                scaled = self.poster.scaled(rect.size().toSize() * 0.9, Qt.AspectRatioMode.KeepAspectRatio,
+                                            Qt.TransformationMode.SmoothTransformation)
+                painter.drawImage(QPointF(rect.center().x() - scaled.width() / 2, rect.top() + 12), scaled)
+            painter.setPen(QColor(SLATE))
+            text_rect = rect.adjusted(24, 24, -24, -24)
+            align = Qt.AlignmentFlag.AlignCenter if self.poster is None else (
+                Qt.AlignmentFlag.AlignBottom | Qt.AlignmentFlag.AlignHCenter)
+            painter.drawText(text_rect, align | Qt.TextFlag.TextWordWrap, self.message)
+            return
+        cam = self.camera
+        lx, ly, lz = cam["left"]
+        ux, uy, uz = cam["up"]
+        fx, fy, fz = cam["forward"]
+        distance = cam["distance"]
+        px, py, pz = (t - distance * f for t, f in zip(cam["target"], cam["forward"]))
+        ox, oy = rect.center().x(), rect.center().y()
+        half = min(rect.width(), rect.height()) / 2
+        perspective = bool(cam["fov"])
+        if perspective:
+            focal = half / math.tan(math.radians(max(1.0, min(170.0, cam["fov"]))) / 2)
+            near = max(1e-9, cam["radius"] * 1e-3)
+        else:
+            focal = half * 0.9 / cam["radius"] * self.home["distance"] / distance
+        vertices, faces = self._simplified() if simplified else (self.vertices, self.faces)
+        points = []
+        for x, y, z in vertices:
+            dx, dy, dz = x - px, y - py, z - pz
+            cx, cy, cz = dx * lx + dy * ly + dz * lz, dx * ux + dy * uy + dz * uz, dx * fx + dy * fy + dz * fz
+            if perspective:
+                if cz < near:
+                    points.append(None)
+                    continue
+                s = focal / cz
+            else:
+                s = focal
+            points.append((ox - cx * s, oy - cy * s, cx, cy, cz))
+        light = _normalized((0.35, 0.55, -1.0))  # dans le repère de la caméra : en haut à gauche, devant
+        triangles = []
+        for i, j, k, r, g, b, a in faces:
+            p, q, t = points[i], points[j], points[k]
+            if p is None or q is None or t is None:
+                continue
+            ax, ay, az = q[2] - p[2], q[3] - p[3], q[4] - p[4]
+            bx, by, bz = t[2] - p[2], t[3] - p[3], t[4] - p[4]
+            nx, ny, nz = ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx
+            length = math.sqrt(nx * nx + ny * ny + nz * nz)
+            if length == 0:
+                continue
+            shade = 0.3 + 0.7 * abs((nx * light[0] + ny * light[1] + nz * light[2]) / length)
+            triangles.append((p[4] + q[4] + t[4], p, q, t, shade, r, g, b, a))
+        triangles.sort(key=lambda item: -item[0])
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)  # pas de liseré entre les triangles
+        for _depth, p, q, t, shade, r, g, b, a in triangles:
+            color = QColor.fromRgbF(min(1.0, r * shade + 0.03), min(1.0, g * shade + 0.03),
+                                    min(1.0, b * shade + 0.03), a)
+            painter.setPen(color)
+            painter.setBrush(color)
+            painter.drawPolygon(QPolygonF([QPointF(p[0], p[1]), QPointF(q[0], q[1]), QPointF(t[0], t[1])]))
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self.camera is not None:
+            pan = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+            self.drag = (event.position(), dict(self.camera), pan)
+            self.interacting = True
+            self.setCursor(Qt.CursorShape.SizeAllCursor if pan else Qt.CursorShape.ClosedHandCursor)
+
+    def mouseMoveEvent(self, event):
+        if self.drag is None:
+            return
+        start, camera, pan = self.drag
+        delta = event.position() - start
+        cam = dict(camera)
+        if pan:  # la cible suit la souris, à l'échelle de la vue
+            step = 2 * cam["distance"] * math.tan(math.radians(cam["fov"] or 30) / 2) / max(1, self.height())
+            cam["target"] = tuple(t + (delta.x() * l + delta.y() * u) * step
+                                  for t, l, u in zip(cam["target"], cam["left"], cam["up"]))
+        else:  # rotation autour de la cible : horizontale autour de l'axe « haut », verticale autour de « gauche »
+            # Le modèle suit la souris : la caméra tourne dans l'autre sens.
+            yaw, pitch = -delta.x() * 0.01, delta.y() * 0.01
+            for key in ("left", "forward"):
+                cam[key] = _rotated(cam[key], cam["up"], yaw)
+            for key in ("up", "forward"):
+                cam[key] = _rotated(cam[key], cam["left"], pitch)
+        self.camera = cam
+        self.update()
+
+    def mouseReleaseEvent(self, event):
+        self.drag = None
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        if self.interacting:
+            self.interacting = False
+            self.update()  # dessin complet une fois la souris lâchée
+
+    def mouseDoubleClickEvent(self, event):
+        self.reset_view()
+
+    def wheelEvent(self, event):
+        steps = event.angleDelta().y() / 120
+        if steps and self.camera is not None:
+            home = self.home["distance"]
+            self.camera["distance"] = max(home * 0.02, min(home * 20, self.camera["distance"] / 1.15 ** steps))
+            self.interacting = True
+            self.settle_timer.start()
+            self.update()
+
+
+def load_model_3d(path):
+    """Modèle 3D à insérer : {"data" (fichier U3D ou PRC), "format", "model" (Model, ou None s'il ne s'affiche pas
+    ici), "view" (caméra par défaut, ou None), "name"}. Un OBJ ou un STL est converti en U3D, que lisent les
+    visionneuses de PDF ; un U3D ou un PRC est inséré tel quel."""
+    with open(path, "rb") as file:
+        data = file.read()
+    extension = os.path.splitext(path)[1].lower()
+    name = os.path.splitext(os.path.basename(path))[0]
+    model = None
+    if pdf3d.is_prc(data):
+        fmt = "PRC"
+    elif pdf3d.is_u3d(data):
+        fmt = "U3D"
+        try:
+            model = pdf3d.read_u3d(data)
+        except pdf3d.U3DError:  # inséré quand même : le lecteur de PDF saura peut-être l'afficher
+            model = None
+    elif extension in (".obj", ".stl"):
+        fmt = "U3D"
+        if extension == ".stl":
+            model = pdf3d.read_stl(data)
+        else:
+            text = data.decode("utf-8", "replace")
+            mtl_text = None
+            match = re.search(r"^[ \t]*mtllib[ \t]+(.+?)\s*$", text, re.M)  # \s : fins de ligne Windows comprises
+            if match:
+                try:
+                    with open(os.path.join(os.path.dirname(path), match.group(1).strip()), encoding="utf-8",
+                              errors="replace") as file:
+                        mtl_text = file.read()
+                except OSError:
+                    pass  # couleurs absentes : gris par défaut
+            model = pdf3d.read_obj(text, mtl_text)
+        if not model.parts:
+            raise ValueError("le fichier ne contient aucun triangle")
+        data = pdf3d.write_u3d(model)
+    else:
+        raise ValueError("format non reconnu : un fichier U3D, PRC, OBJ ou STL est attendu")
+    if model is not None and not model.parts:
+        model = None
+    view = None
+    if model is not None:
+        c2w, distance = pdf3d.camera_for(model)
+        view = {"c2w": c2w, "distance": distance, "fov": 30.0}
+    return {"data": data, "format": fmt, "model": model, "view": view, "name": name}
+
+
+def model_poster(pending, width, height):
+    """Image d'un modèle 3D à insérer, vue depuis sa caméra par défaut (ou vignette « 3D » pour un PRC)."""
+    if pending["model"] is not None:
+        view = Model3DView()
+        view.set_model(pending["model"], pending["view"])
+        return view.render_image(width, height)
+    image = QImage(width, height, QImage.Format.Format_RGB32)
+    image.fill(QColor("#f1f5f9"))
+    painter = QPainter(image)
+    side = min(width, height) * 0.4
+    painter.drawPixmap(QRectF(width / 2 - side / 2, height * 0.42 - side / 2, side, side).toRect(),
+                       cube_icon().pixmap(256, 256))
+    font = QFont("Segoe UI")
+    font.setPixelSize(max(8, round(min(width, height) * 0.06)))
+    painter.setFont(font)
+    painter.setPen(QColor(SLATE))
+    painter.drawText(QRectF(0, height * 0.68, width, height * 0.3),
+                     Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
+                     f"Modèle 3D « {pending['name']} »\ncliquez pour l'afficher (Adobe Acrobat Reader)")
+    painter.end()
+    return image
+
+
+def model_size_text(size):
+    if size < 1024 * 1024:
+        return f"{max(1, round(size / 1024))} Ko"
+    return f"{size / 1024 / 1024:.1f} Mo".replace(".", ",")
+
+
+class Models3DDialog(QDialog):
+    """Modèles 3D du document : liste, affichage en relief, export (fichier d'origine ou OBJ) et suppression."""
+
+    def __init__(self, editor, select_annot=None):
+        super().__init__(editor)
+        self.editor = editor
+        self.setWindowTitle("Modèles 3D du document")
+        self.resize(1000, 680)
+        self.decoded = {}  # xref du flux → (Model ou None, message)
+        self.reading = {}  # xref du flux → (fil de lecture, résultat, clé du cache de la fenêtre principale)
+        self.read_timer = QTimer(self)
+        self.read_timer.setInterval(50)
+        self.read_timer.timeout.connect(self._poll_reading)
+        self.target_page = None
+
+        self.list = QListWidget()
+        self.list.setMinimumWidth(230)
+        self.list.currentRowChanged.connect(self._show)
+        self.view = Model3DView()
+        self.notes = QLabel()
+        self.notes.setObjectName("hint")
+        self.notes.setWordWrap(True)
+        hint = QLabel(MODEL_3D_HINT)
+        hint.setObjectName("hint")
+
+        right = QWidget()
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.addWidget(self.view, 1)
+        right_layout.addWidget(self.notes)
+        right_layout.addWidget(hint)
+        splitter = QSplitter()
+        splitter.addWidget(self.list)
+        splitter.addWidget(right)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([250, 750])
+
+        self.reset_button = QPushButton("Vue d'origine")
+        self.reset_button.clicked.connect(self.view.reset_view)
+        self.page_button = QPushButton("Aller à la page")
+        self.page_button.clicked.connect(self._go_to_page)
+        self.export_button = QPushButton(make_icon("save"), "Exporter le fichier…")
+        self.export_button.setToolTip("Enregistrer le modèle tel qu'il est dans le PDF (.u3d ou .prc)")
+        self.export_button.clicked.connect(self._export)
+        self.obj_button = QPushButton("Exporter en OBJ…")
+        self.obj_button.setToolTip("Enregistrer le modèle au format OBJ (avec ses couleurs, fichier .mtl), lisible "
+                                   "par la plupart des logiciels 3D et d'impression 3D")
+        self.obj_button.clicked.connect(self._export_obj)
+        self.remove_button = QPushButton(make_icon("delete"), "Retirer du document")
+        self.remove_button.clicked.connect(self._remove)
+        close_button = QPushButton("Fermer")
+        close_button.clicked.connect(self.reject)
+        buttons = QHBoxLayout()
+        for button in (self.reset_button, self.page_button, self.export_button, self.obj_button,
+                       self.remove_button):
+            buttons.addWidget(button)
+        buttons.addStretch()
+        buttons.addWidget(close_button)
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(splitter, 1)
+        layout.addLayout(buttons)
+        self._fill(select_annot)
+
+    def _fill(self, select_annot=None):
+        self.models = self.editor.models_3d()
+        self.list.blockSignals(True)
+        self.list.clear()
+        for model in self.models:
+            item = QListWidgetItem(cube_icon(), f"Page {model['page'] + 1} — {model['name']}\n"
+                                                f"{model['format']} · {model_size_text(model['size'])}")
+            self.list.addItem(item)
+        self.list.blockSignals(False)
+        row = next((i for i, m in enumerate(self.models) if m["annot"] == select_annot), 0)
+        if self.models:
+            self.list.setCurrentRow(row)
+            self._show(row)
+        else:
+            self.view.set_model(None, message="Ce document ne contient plus de modèle 3D.")
+            self._update_buttons()
+
+    def current(self):
+        row = self.list.currentRow()
+        return self.models[row] if 0 <= row < len(self.models) else None
+
+    def _decode(self, model):
+        """(Model ou None, message) du modèle, ou None pendant sa lecture. Le décodage, en Python pur, se fait dans un
+        fil à part : un gros modèle (des centaines de milliers de triangles) demande plusieurs secondes, pendant
+        lesquelles la fenêtre reste utilisable. Le résultat est gardé par la fenêtre principale."""
+        key = model["stream"]
+        if key in self.decoded:
+            return self.decoded[key]
+        if model["format"] == "PRC":
+            self.decoded[key] = (None, "Ce modèle est au format PRC (Adobe), que " + APP_NAME + " ne sait pas "
+                                 "afficher : voici l'image que le PDF montre à sa place. Exportez le fichier pour "
+                                 "l'ouvrir dans un logiciel 3D, ou ouvrez le PDF dans Adobe Acrobat Reader.")
+            return self.decoded[key]
+        if key in self.reading:
+            return None
+        data = pdf3d.model_data(self.editor.doc, model)  # MuPDF : dans ce fil-ci, jamais dans l'autre
+        cache_key = (len(data), hash(data))
+        if cache_key in self.editor.decoded_3d:
+            self.decoded[key] = self.editor.decoded_3d[cache_key]
+            return self.decoded[key]
+        outcome = []
+
+        def work():
+            try:
+                decoded = pdf3d.read_u3d(data)
+                outcome.append((decoded, "" if decoded.parts else "Ce modèle ne contient aucun triangle à afficher."))
+            except Exception as exc:
+                outcome.append((None, f"Ce modèle U3D n'a pas pu être lu ({exc}). Vous pouvez quand même exporter "
+                                      "le fichier."))
+
+        thread = threading.Thread(target=work, daemon=True)  # abandonné sans attendre si la fenêtre est fermée
+        thread.start()
+        self.reading[key] = (thread, outcome, cache_key)
+        self.read_timer.start()
+        return None
+
+    def _poll_reading(self):
+        for key, (thread, outcome, cache_key) in list(self.reading.items()):
+            if thread.is_alive():
+                continue
+            del self.reading[key]
+            self.decoded[key] = outcome[0] if outcome else (None, "La lecture du modèle a été interrompue.")
+            self.editor.remember_3d(cache_key, self.decoded[key])
+            model = self.current()
+            if model is not None and model["stream"] == key:
+                self._show(self.list.currentRow())
+        if not self.reading:
+            self.read_timer.stop()
+
+    def _poster(self, model):
+        page = self.editor.doc[model["page"]]
+        clip = pymupdf.Rect(model["rect"]) * page.rotation_matrix
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(2, 2), clip=clip.normalize(), alpha=False)
+        return QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888).copy()
+
+    def _show(self, row):
+        model = self.current()
+        if model is None:
+            return
+        result = self._decode(model)
+        if result is None:
+            self.view.set_model(None, message="Lecture du modèle 3D…\n(un gros modèle demande quelques secondes)")
+            self.notes.setText("")
+            self._update_buttons()
+            return
+        decoded, message = result
+        if decoded is not None and decoded.parts:
+            self.view.set_model(decoded, pdf3d.default_view(self.editor.doc, model))
+            def number(n):
+                return f"{n:,}".replace(",", " ")  # 79 202 : espace fine insécable entre les milliers
+
+            if self.view.capped:
+                details = [f"{number(decoded.triangle_count)} triangles, affichés simplifiés "
+                           f"({number(len(self.view.faces))} triangles) pour rester fluides ; les exports les gardent "
+                           "tous."]
+            else:
+                details = [f"{number(decoded.triangle_count)} triangles."]
+            details += decoded.notes
+            self.notes.setText(" ".join(details))
+        else:
+            self.view.set_model(None, message=message, poster=self._poster(model))
+            self.notes.setText("")
+        self._update_buttons()
+
+    def _update_buttons(self):
+        model = self.current()
+        decoded = self.decoded.get(model["stream"], (None, ""))[0] if model else None
+        has_view = decoded is not None and bool(decoded.parts)
+        self.reset_button.setEnabled(has_view)
+        self.obj_button.setEnabled(has_view)
+        for button in (self.page_button, self.export_button, self.remove_button):
+            button.setEnabled(model is not None)
+
+    def _go_to_page(self):
+        model = self.current()
+        if model is not None:
+            self.target_page = model["page"]
+            self.accept()
+
+    def _base_name(self, model):
+        name = os.path.splitext(os.path.basename(model["name"]))[0]
+        name = re.sub(r'[\\/:*?"<>|]+', "_", name).strip(" .") or "modèle 3D"
+        folder = os.path.dirname(self.editor.path) if self.editor.path else ""
+        return os.path.join(folder, name)
+
+    def _export(self):
+        model = self.current()
+        if model is None:
+            return
+        extension = model["format"].lower()
+        path, _ = QFileDialog.getSaveFileName(self, "Exporter le modèle 3D", f"{self._base_name(model)}.{extension}",
+                                              f"{model['format']} (*.{extension})")
+        if not path:
+            return
+        try:
+            with open(path, "wb") as file:
+                file.write(pdf3d.model_data(self.editor.doc, model))
+        except OSError as exc:
+            QMessageBox.critical(self, "Erreur", f"Impossible d'enregistrer le fichier :\n{path}\n\n{exc}")
+
+    def _export_obj(self):
+        model = self.current()
+        decoded = self.decoded.get(model["stream"], (None, ""))[0] if model else None
+        if decoded is None:
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Exporter en OBJ", f"{self._base_name(model)}.obj",
+                                              "OBJ (*.obj)")
+        if not path:
+            return
+        mtl_path = os.path.splitext(path)[0] + ".mtl"
+        obj_text, mtl_text = pdf3d.write_obj(decoded, os.path.basename(mtl_path))
+        try:
+            with open(path, "w", encoding="utf-8", newline="\n") as file:
+                file.write(obj_text)
+            with open(mtl_path, "w", encoding="utf-8", newline="\n") as file:
+                file.write(mtl_text)
+        except OSError as exc:
+            QMessageBox.critical(self, "Erreur", f"Impossible d'enregistrer le fichier :\n{path}\n\n{exc}")
+            return
+        self.notes.setText(f"Enregistré : {os.path.basename(path)} et {os.path.basename(mtl_path)} (couleurs).")
+
+    def _remove(self):
+        model = self.current()
+        if model is None:
+            return
+        answer = QMessageBox.question(
+            self, "Retirer le modèle 3D",
+            f"Retirer « {model['name']} » de la page {model['page'] + 1} ?\n\nCtrl+Z dans la fenêtre principale "
+            "permet de revenir en arrière.")
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self.editor.remove_model_3d(model)
+        self._fill()
+
+
 # Fonctionnalités présentées sur l'écran d'accueil : (icône, titre, description, raccourcis)
 FEATURES = [
     ("open", "Ouvrir, enregistrer et imprimer",
@@ -6374,6 +7036,10 @@ FEATURES = [
      "Le texte d'un PDF scanné est lu sur l'image et posé, invisible, sur chaque page : il se cherche, se sélectionne "
      "et se copie. Tout se fait sur cet ordinateur.",
      "Ctrl+Maj+O"),
+    ("cube", "Modèles 3D",
+     "Voyez en relief les modèles 3D d'un PDF (U3D) et faites-les tourner, exportez-les (U3D, PRC, OBJ), ou "
+     "insérez un modèle U3D, PRC, OBJ ou STL dans une page.",
+     "Ctrl+Maj+D"),
 ]
 
 
@@ -6520,6 +7186,8 @@ class PdfEditor(QMainWindow):
         self.pending_image = None  # image en cours de placement : {"path", "pixmap", "signature"}
         self.last_compression = COMPRESS_NONE  # choix présélectionné dans la fenêtre de compression
         self.remembered_compression = None  # choix gardé pour « Enregistrer » (« ne plus demander »)
+        self._models3d_cache = None  # (document, numéro d'état, modèles 3D trouvés)
+        self.decoded_3d = {}  # (taille, empreinte) du fichier U3D → (Model ou None, message) : déjà décodés
 
         self.container = PagesContainer()
         self.layout = QVBoxLayout(self.container)
@@ -6679,6 +7347,10 @@ class PdfEditor(QMainWindow):
         self.insert_signature_action.triggered.connect(lambda: self.insert_image_dialog(signature=True))
         edit_menu.addAction(self.insert_signature_action)
 
+        self.insert_model_action = QAction(make_icon("cube"), "Insérer un modèle &3D…", self)
+        self.insert_model_action.triggered.connect(self.insert_model_dialog)
+        edit_menu.addAction(self.insert_model_action)
+
         self.ocr_action = QAction(make_icon("ocr"), "Reconnaissance de te&xte (OCR)…", self)
         self.ocr_action.setShortcut("Ctrl+Shift+O")
         self.ocr_action.triggered.connect(self.ocr_dialog)
@@ -6720,6 +7392,12 @@ class PdfEditor(QMainWindow):
 
         view_menu.addSeparator()
 
+        # Visible seulement quand le document contient des modèles 3D.
+        self.models3d_action = QAction(make_icon("cube"), "&Modèles 3D du document…", self)
+        self.models3d_action.setShortcut("Ctrl+Shift+D")
+        self.models3d_action.triggered.connect(lambda: self.models_3d_dialog())
+        view_menu.addAction(self.models3d_action)
+
         self.goto_action = QAction("&Aller à la page…", self)
         self.goto_action.setShortcut("Ctrl+G")
         self.goto_action.triggered.connect(self.go_to_page_dialog)
@@ -6741,7 +7419,7 @@ class PdfEditor(QMainWindow):
             f"<p style='margin-top:4px;'><b>Version {APP_VERSION}</b> — {APP_DATE}</p>"
             "<p>Éditeur de PDF : modification du texte, concaténation, organisation, rotation "
             "et suppression des pages, recherche et remplacement, annulation et rétablissement, impression, "
-            "photos d'identité, comparaison de deux PDF, reconnaissance de texte (OCR).</p>"
+            "photos d'identité, comparaison de deux PDF, reconnaissance de texte (OCR), modèles 3D.</p>"
             f"<p style='color:{SLATE};'>Reconnaissance de texte : Tesseract (licence Apache 2.0), intégré à PyMuPDF, "
             "avec ses données de langue française et anglaise.</p>"
             f"<p>Application écrite par <b>{APP_AUTHOR}</b><br>"
@@ -6765,7 +7443,8 @@ class PdfEditor(QMainWindow):
             [(self.undo_action, "Annuler"), (self.redo_action, "Rétablir")],
             [(self.edit_action, "Éditer le texte"), (self.reorder_action, "Pages"),
              (self.find_action, "Rechercher"), (self.replace_action, "Remplacer"), (self.ocr_action, "OCR")],
-            [(self.insert_image_action, "Image"), (self.insert_signature_action, "Signature")],
+            [(self.insert_image_action, "Image"), (self.insert_signature_action, "Signature"),
+             (self.models3d_action, "Modèles 3D")],  # visible seulement si le document en contient
             [(self.zoom_out_action, "Zoom −")],
         ]
         for group in groups:
@@ -6804,8 +7483,10 @@ class PdfEditor(QMainWindow):
         self.modify_sheet_action.setVisible(has_doc and is_id_photo_sheet(self.doc))
         for action in (self.find_action, self.replace_action, self.find_next_action, self.find_previous_action,
                        self.zoom_in_action, self.zoom_out_action, self.goto_action,
-                       self.insert_image_action, self.insert_signature_action, self.ocr_action):
+                       self.insert_image_action, self.insert_signature_action, self.insert_model_action,
+                       self.ocr_action):
             action.setEnabled(has_doc)
+        self.models3d_action.setVisible(bool(self.models_3d()))
         self._update_zoom_label()
         self.undo_action.setEnabled(bool(self.undo_stack))
         self.undo_action.setText(
@@ -6899,6 +7580,8 @@ class PdfEditor(QMainWindow):
         pix = page.get_pixmap(matrix=pymupdf.Matrix(self.zoom, self.zoom), alpha=False)
         image = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888).copy()
         self.pages[index].set_content(QPixmap.fromImage(image), page_spans(page), self.zoom, page_fields(page))
+        self.pages[index].models3d = [(tuple((pymupdf.Rect(m["rect"]) * page.rotation_matrix).normalize()),
+                                       m["annot"]) for m in self.models_3d() if m["page"] == index]
 
     # --- Navigation -------------------------------------------------------
 
@@ -6952,6 +7635,7 @@ class PdfEditor(QMainWindow):
             widget.rotate_requested.connect(self.rotate_page)
             widget.delete_requested.connect(self.delete_page)
             widget.ocr_text_clicked.connect(self.explain_ocr_text)
+            widget.model3d_requested.connect(lambda _page, annot: self.models_3d_dialog(annot))
             widget.set_edit_mode(self.edit_action.isChecked())
             self.layout.addWidget(widget)
             self.pages.append(widget)
@@ -7303,6 +7987,9 @@ class PdfEditor(QMainWindow):
             return
         page = self.doc[page_index]
         rect = pymupdf.Rect(view_rect) * page.derotation_matrix
+        if "model3d" in pending:
+            self._place_model_3d(page, rect, pending["model3d"])
+            return
         what = "signature" if pending["signature"] else "image"
         source = dict(pending["source"])
         # rotate : l'image reste droite à l'écran sur une page pivotée, et une photo JPEG prise en hauteur est
@@ -7324,6 +8011,105 @@ class PdfEditor(QMainWindow):
     def cancel_image(self, page_index):
         self.pending_image = None
         self.statusBar().showMessage("Insertion annulée.", 3000)
+
+    # --- Modèles 3D -------------------------------------------------------
+
+    def models_3d(self):
+        """Modèles 3D du document, recherchés une fois par état du document."""
+        if self.doc is None:
+            return []
+        cache = self._models3d_cache
+        if cache is None or cache[0] is not self.doc or cache[1] != self.state_id:
+            try:
+                models = pdf3d.find_models(self.doc)
+            except Exception:  # structure inattendue : le document reste utilisable sans la 3D
+                models = []
+            cache = self._models3d_cache = (self.doc, self.state_id, models)
+        return cache[2]
+
+    def remember_3d(self, key, result):
+        """Garde les derniers modèles décodés : rouvrir la fenêtre ne les relit pas."""
+        self.decoded_3d[key] = result
+        while len(self.decoded_3d) > 6:
+            del self.decoded_3d[next(iter(self.decoded_3d))]
+
+    def models_3d_dialog(self, select_annot=None):
+        if self.doc is None:
+            return
+        if not self.models_3d():
+            QMessageBox.information(self, "Modèles 3D", "Ce document ne contient aucun modèle 3D.")
+            return
+        dialog = Models3DDialog(self, select_annot)
+        dialog.exec()
+        if dialog.target_page is not None:
+            self.go_to_page(dialog.target_page)
+
+    def remove_model_3d(self, model):
+        self.push_undo("retrait d'un modèle 3D")
+        pdf3d.remove_model(self.doc, model)
+        self._set_modified(True)
+        self.render_page(model["page"])
+        self._update_actions()
+        self.statusBar().showMessage("Modèle 3D retiré (Ctrl+Z pour annuler).", 5000)
+
+    def insert_model_dialog(self):
+        """Choisit un modèle 3D (U3D, PRC, OBJ ou STL) et le pose sur la page affichée, prêt à être placé."""
+        if self.doc is None:
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "Insérer un modèle 3D", "", MODEL_3D_FILTER)
+        if not path:
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            pending = load_model_3d(path)
+            preview = model_poster(pending, 640, 480)
+        except Exception as exc:
+            QMessageBox.critical(self, "Erreur", f"Impossible de lire le modèle 3D :\n{path}\n\n{exc}")
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.start_model_placement(pending, preview)
+
+    def start_model_placement(self, pending, preview):
+        for widget in self.pages:  # un seul objet en cours de placement à la fois
+            widget.end_placement(False)
+        index = self.current_page()
+        widget = self.pages[index]
+        page_w, page_h = widget.width() / self.zoom, widget.height() / self.zoom
+        w = page_w * 0.6
+        h = w * 3 / 4
+        if h > page_h * 0.6:
+            h = page_h * 0.6
+            w = h * 4 / 3
+        top = self.scroll.verticalScrollBar().value() - widget.y()
+        visible_top = max(0, top)
+        visible_bottom = min(widget.height(), top + self.scroll.viewport().height())
+        cx, cy = page_w / 2, (visible_top + visible_bottom) / 2 / self.zoom
+        self.pending_image = {"model3d": pending}
+        widget.start_placement(preview, (cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2))
+        self.statusBar().showMessage(
+            "Faites glisser le modèle 3D pour le déplacer et ses coins pour le redimensionner (Maj : sans garder les "
+            "proportions), puis Entrée ou « Valider ». Échap pour annuler.")
+
+    def _place_model_3d(self, page, rect, pending):
+        # Image affichée dans la page (et par les lecteurs sans 3D), aux proportions de l'emplacement choisi.
+        scale = min(3.0, 1600 / max(rect.width, rect.height))
+        poster = model_poster(pending, max(16, round(rect.width * scale)), max(16, round(rect.height * scale)))
+        self.push_undo("insertion d'un modèle 3D")
+        try:
+            pdf3d.insert_model(self.doc, page, rect, pending["data"], pending["format"], qimage_rgb(poster),
+                               pending["view"], pending["name"])
+        except Exception as exc:
+            _label, *state = self.undo_stack.pop()
+            self._restore(*state)
+            QMessageBox.critical(self, "Erreur", f"Impossible d'insérer le modèle 3D :\n{exc}")
+            return
+        self._set_modified(True)
+        self.render_page(page.number)
+        self._update_actions()
+        self.statusBar().showMessage(
+            "Modèle 3D inséré (Ctrl+Z pour annuler). Il tourne dans Adobe Acrobat Reader ; les lecteurs sans 3D "
+            "montrent son image.", 8000)
 
     # --- Recherche -------------------------------------------------------
 
@@ -7675,6 +8461,11 @@ class PdfEditor(QMainWindow):
         elif self.modify_sheet_action.isVisible():
             self.statusBar().showMessage("Planche de photos d'identité : « Modifier la planche » (Ctrl+Maj+M) pour "
                                          "changer le recadrage, le format ou la disposition.", 10000)
+        elif self.models_3d():
+            count = len(self.models_3d())
+            self.statusBar().showMessage(
+                f"Ce document contient {count} modèle{'s' if count > 1 else ''} 3D : double-cliquez dessus, ou "
+                "« Modèles 3D » (Ctrl+Maj+D), pour le voir en relief.", 12000)
 
     def close_document(self):
         """Ferme le PDF en cours (après avoir proposé d'enregistrer) et revient à l'écran d'accueil."""
