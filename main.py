@@ -8465,7 +8465,7 @@ class PdfEditor(QMainWindow):
             count = len(self.models_3d())
             self.statusBar().showMessage(
                 f"Ce document contient {count} modèle{'s' if count > 1 else ''} 3D : double-cliquez dessus, ou "
-                "« Modèles 3D » (Ctrl+Maj+D), pour le voir en relief.", 12000)
+                f"« Modèles 3D » (Ctrl+Maj+D), pour {'les' if count > 1 else 'le'} voir en relief.", 12000)
 
     def close_document(self):
         """Ferme le PDF en cours (après avoir proposé d'enregistrer) et revient à l'écran d'accueil."""
